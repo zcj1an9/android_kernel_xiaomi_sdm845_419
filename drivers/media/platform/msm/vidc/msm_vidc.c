@@ -313,7 +313,12 @@ int msm_vidc_g_fmt(void *instance, struct v4l2_format *f)
 			inst->prop.width[port]);
 	f->fmt.pix_mp.plane_fmt[0].reserved[0] = VENUS_Y_SCANLINES(color_format,
 			inst->prop.height[port]);
-	f->fmt.pix_mp.plane_fmt[0].sizeimage = VENUS_BUFFER_SIZE(color_format,
+	if (is_decode_session(inst) && port == CAPTURE_PORT &&
+			color_format == COLOR_FMT_NV12_UBWC)
+		f->fmt.pix_mp.plane_fmt[0].sizeimage =
+			msm_vdec_capture_size(inst);
+	else
+		f->fmt.pix_mp.plane_fmt[0].sizeimage = VENUS_BUFFER_SIZE(color_format,
 			inst->prop.width[port], inst->prop.height[port]);
 
 	dprintk(VIDC_DBG,
@@ -507,6 +512,34 @@ int msm_vidc_release_buffer(void *instance, int type, unsigned int index)
 }
 EXPORT_SYMBOL(msm_vidc_release_buffer);
 
+static void msm_vidc_log_qbuf_error(struct msm_vidc_inst *inst,
+		struct vb2_queue *q, const struct v4l2_buffer *b, int rc)
+{
+	struct vb2_buffer *vb = NULL;
+	char sizes[VB2_MAX_PLANES * 28 + 1] = { 0 };
+	size_t written = 0;
+	unsigned int plane;
+
+	if (b->index < q->num_buffers)
+		vb = q->bufs[b->index];
+	if (vb) {
+		for (plane = 0; plane < min(b->length, vb->num_planes); plane++)
+			written += scnprintf(sizes + written,
+				sizeof(sizes) - written, " p%u=%u/%u", plane,
+				b->m.planes[plane].length,
+				vb->planes[plane].min_length);
+	}
+
+	dprintk_ratelimit(VIDC_ERR,
+		"Failed to qbuf: %x rc %d type %u mem %u index %u planes %u; "
+		"vb2 type %u mem %u count %u planes %u state %d streaming %u started %u fourcc %08x len/min:%s\n",
+		hash32_ptr(inst->session), rc, b->type, b->memory, b->index,
+		b->length, q->type, q->memory, q->num_buffers,
+		vb ? vb->num_planes : 0, vb ? (int)vb->state : -1,
+		q->streaming, q->start_streaming_called, inst->clk_data.opb_fourcc,
+		sizes);
+}
+
 int msm_vidc_qbuf(void *instance, struct v4l2_buffer *b)
 {
 	struct msm_vidc_inst *inst = instance;
@@ -522,8 +555,10 @@ int msm_vidc_qbuf(void *instance, struct v4l2_buffer *b)
 	}
 
 	if (!IS_ALIGNED(b->m.planes[0].length, SZ_4K)) {
-		dprintk(VIDC_ERR, "qbuf: %x: buffer size not 4K aligned - %u\n",
-			hash32_ptr(inst->session), b->m.planes[0].length);
+		dprintk_ratelimit(VIDC_ERR,
+			"qbuf: %x: buffer size not 4K aligned, type %u index %u len %u\n",
+			hash32_ptr(inst->session), b->type, b->index,
+			b->m.planes[0].length);
 		return -EINVAL;
 	}
 
@@ -535,11 +570,13 @@ int msm_vidc_qbuf(void *instance, struct v4l2_buffer *b)
 	}
 	mutex_lock(&q->lock);
 
-	if ((inst->out_flush && b->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) || inst->in_flush) {
-		dprintk(VIDC_ERR,
+	if (inst->in_flush ||
+	    (inst->out_flush && b->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)) {
+		dprintk_ratelimit(VIDC_ERR,
 			"%s: %x: in flush, discarding qbuf, type %u, index %u\n",
 			__func__, hash32_ptr(inst->session), b->type, b->index);
-		return -EINVAL;
+		rc = -EINVAL;
+		goto unlock;
 	}
 
 	for (i = 0; i < b->length; i++) {
@@ -568,8 +605,9 @@ int msm_vidc_qbuf(void *instance, struct v4l2_buffer *b)
 
 	rc = vb2_qbuf(&q->vb2_bufq, b);
 	if (rc)
-		dprintk(VIDC_ERR, "Failed to qbuf, %d\n", rc);
+		msm_vidc_log_qbuf_error(inst, &q->vb2_bufq, b, rc);
 
+unlock:
 	mutex_unlock(&q->lock);
 	return rc;
 }
@@ -849,6 +887,11 @@ static int msm_vidc_queue_setup(struct vb2_queue *q,
 			*num_buffers > MAX_NUM_CAPTURE_BUFFERS)
 			bufreq->buffer_count_actual = *num_buffers =
 				MIN_NUM_CAPTURE_BUFFERS;
+
+		if (is_decode_session(inst) &&
+		    inst->fmts[CAPTURE_PORT].fourcc == V4L2_PIX_FMT_NV12_UBWC)
+			inst->bufq[CAPTURE_PORT].plane_sizes[0] =
+				msm_vdec_capture_size(inst);
 
 		for (i = 0; i < *num_planes; i++)
 			sizes[i] = inst->bufq[CAPTURE_PORT].plane_sizes[i];

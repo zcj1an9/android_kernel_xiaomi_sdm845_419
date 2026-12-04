@@ -482,6 +482,29 @@ static u32 get_frame_size(struct msm_vidc_inst *inst,
 	return frame_size;
 }
 
+u32 msm_vdec_capture_size(struct msm_vidc_inst *inst)
+{
+	const struct msm_vidc_format *fmt = &inst->fmts[CAPTURE_PORT];
+	u32 width = inst->prop.width[CAPTURE_PORT];
+	u32 height = inst->prop.height[CAPTURE_PORT];
+	u32 size;
+
+	if (fmt->fourcc != V4L2_PIX_FMT_NV12_UBWC ||
+	    inst->bufq[CAPTURE_PORT].num_planes != 2 ||
+	    (inst->flags & VIDC_SECURE))
+		return fmt->get_frame_size(0, height, width);
+
+	/* Keep both fields of UBWC, with extradata in the second plane. */
+	size = 2 * VENUS_BUFFER_SIZE_USED(COLOR_FMT_NV12_UBWC,
+		width, DIV_ROUND_UP(height, 2), 0);
+
+	/* Preserve the additional room for the last unaligned row. */
+	if (width >= 2400 && height >= 2400)
+		size += ALIGN(width, 512) * 512;
+
+	return size;
+}
+
 struct msm_vidc_format vdec_formats[] = {
 	{
 		.name = "YCbCr Semiplanar 4:2:0",
@@ -688,8 +711,7 @@ int msm_vdec_s_fmt(struct msm_vidc_inst *inst, struct v4l2_format *f)
 		}
 
 		f->fmt.pix_mp.plane_fmt[0].sizeimage =
-			inst->fmts[fmt->type].get_frame_size(0,
-			f->fmt.pix_mp.height, f->fmt.pix_mp.width);
+			msm_vdec_capture_size(inst);
 
 		extra_idx = EXTRADATA_IDX(inst->bufq[fmt->type].num_planes);
 		if (extra_idx && extra_idx < VIDEO_MAX_PLANES) {
