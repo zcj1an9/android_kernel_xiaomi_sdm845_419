@@ -441,6 +441,17 @@ struct msm_vidc_core {
 	struct msm_vidc_core_ops *core_ops;
 };
 
+struct msm_vidc_mirror_output {
+	unsigned long start;
+	u32 bytes;
+	u32 frames;
+	u32 keyframes;
+	u32 dropped;
+	u32 age_samples;
+	u32 age_max_us;
+	u64 age_sum_us;
+};
+
 struct msm_vidc_inst {
 	struct list_head list;
 	struct mutex sync_lock, lock;
@@ -477,6 +488,10 @@ struct msm_vidc_inst {
 	void *priv;
 	struct msm_vidc_debug debug;
 	struct buf_count count;
+	unsigned long nv12_hfi_logged;
+	bool venc_qp_range_set;
+	bool mirror_qp_test;
+	struct msm_vidc_mirror_output mirror_output;
 	struct clock_data clk_data;
 	enum msm_vidc_modes flags;
 	struct msm_vidc_capability capability;

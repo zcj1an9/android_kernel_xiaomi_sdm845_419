@@ -706,6 +706,12 @@ static int sde_encoder_phys_wb_atomic_check(
 		return -EINVAL;
 	}
 
+	/* A standalone writeback cannot share a CRTC with another encoder. */
+	if (!(wb_cfg->features & BIT(SDE_WB_HAS_CWB)) &&
+			(crtc_state->encoder_mask &
+			 ~drm_encoder_mask(phys_enc->parent)))
+		return -EINVAL;
+
 	clone_mode_curr = _sde_enc_phys_wb_detect_cwb(phys_enc, crtc_state);
 
 	/**

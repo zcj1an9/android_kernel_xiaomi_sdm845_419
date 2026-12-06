@@ -11,7 +11,10 @@
  *
  */
 
+#include <linux/dma-buf.h>
 #include <linux/jiffies.h>
+#include <linux/ktime.h>
+#include <linux/scatterlist.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/kernel.h>
@@ -22,6 +25,7 @@
 #include "vidc_hfi_api.h"
 #include "msm_vidc_debug.h"
 #include "msm_vidc_clocks.h"
+#include "msm_venc.h"
 #include "msm_cvp.h"
 
 #define MSM_VIDC_QBUF_BATCH_TIMEOUT 300
@@ -1937,6 +1941,10 @@ static void handle_stop_done(enum hal_command_response cmd, void *data)
 		return;
 	}
 
+	if (READ_ONCE(inst->mirror_qp_test)) {
+		WRITE_ONCE(inst->mirror_qp_test, false);
+		memset(&inst->mirror_output, 0, sizeof(inst->mirror_output));
+	}
 	signal_session_msg_receipt(cmd, inst);
 	put_inst(inst);
 }
@@ -2623,6 +2631,54 @@ enum hal_buffer msm_comm_get_hal_output_buffer(struct msm_vidc_inst *inst)
 		return HAL_BUFFER_OUTPUT;
 }
 
+static void msm_vidc_log_mirror_output(struct msm_vidc_inst *inst,
+		const struct vidc_hal_fbd *fbd, u64 timestamp_us)
+{
+	struct msm_vidc_mirror_output *stats = &inst->mirror_output;
+	unsigned long now = jiffies;
+	u32 elapsed_ms;
+
+	if (!stats->start)
+		stats->start = now;
+	stats->bytes += fbd->filled_len1;
+
+	if (fbd->flags1 & HAL_BUFFERFLAG_DROP_FRAME) {
+		stats->dropped++;
+	} else if (fbd->filled_len1 &&
+		   !(fbd->flags1 & HAL_BUFFERFLAG_CODECCONFIG)) {
+		u64 now_us = div_u64(ktime_get_ns(), NSEC_PER_USEC);
+
+		stats->frames++;
+		if (fbd->flags1 & HAL_BUFFERFLAG_SYNCFRAME)
+			stats->keyframes++;
+		/* Only compare timestamps consistent with the monotonic clock. */
+		if (timestamp_us && timestamp_us <= now_us &&
+		    now_us - timestamp_us <= 10 * USEC_PER_SEC) {
+			u32 age_us = now_us - timestamp_us;
+
+			stats->age_samples++;
+			stats->age_sum_us += age_us;
+			stats->age_max_us = max(stats->age_max_us, age_us);
+		}
+	}
+
+	if (time_before(now, stats->start + HZ))
+		return;
+
+	elapsed_ms = jiffies_to_msecs(now - stats->start);
+	dprintk(VIDC_WARN,
+		"venc hevc mirror output %x ms=%u bytes=%u kbps=%llu target_bps=%u frames=%u sync=%u dropped=%u mode=%u low_latency=%u age_samples=%u age_avg_us=%llu age_max_us=%u\n",
+		hash32_ptr(inst->session), elapsed_ms, stats->bytes,
+		div_u64((u64)stats->bytes * 8, elapsed_ms),
+		READ_ONCE(inst->clk_data.bitrate), stats->frames,
+		stats->keyframes, stats->dropped, inst->clk_data.work_mode,
+		inst->clk_data.low_latency_mode, stats->age_samples,
+		stats->age_samples ?
+			div_u64(stats->age_sum_us, stats->age_samples) : 0,
+		stats->age_max_us);
+	*stats = (struct msm_vidc_mirror_output) { .start = now };
+}
+
 static void handle_fbd(enum hal_command_response cmd, void *data)
 {
 	struct msm_vidc_cb_data_done *response = data;
@@ -2690,6 +2746,8 @@ static void handle_fbd(enum hal_command_response cmd, void *data)
 
 	time_usec = fill_buf_done->timestamp_hi;
 	time_usec = (time_usec << 32) | fill_buf_done->timestamp_lo;
+	if (READ_ONCE(inst->mirror_qp_test))
+		msm_vidc_log_mirror_output(inst, fill_buf_done, time_usec);
 
 	vb->timestamp = (time_usec * NSEC_PER_USEC);
 
@@ -4347,6 +4405,26 @@ static int num_pending_qbufs(struct msm_vidc_inst *inst, u32 type)
 	return count;
 }
 
+static void msm_comm_log_venc_hfi_buffer(struct msm_vidc_inst *inst,
+		const struct msm_smem *smem, const struct vidc_frame_data *frame,
+		const char *command, unsigned int index)
+{
+	const struct dma_mapping_info *mapping = &smem->mapping_info;
+	const struct context_bank_info *cb = mapping->cb_info;
+	const struct dma_buf *dbuf = smem->dma_buf;
+	const struct scatterlist *sg = mapping->table ? mapping->table->sgl : NULL;
+
+	/* One record per command type and session, independent of setup logs. */
+	dprintk(VIDC_ERR,
+		"venc nv12 %x HFI %s idx=%u iova=%#x alloc=%u filled=%u off=%u dma=%zu mapped=%u cb=%s start=%#x span=%#x buf_secure=%u\n",
+		hash32_ptr(inst->session), command, index, frame->device_addr,
+		frame->alloc_len, frame->filled_len, frame->offset,
+		dbuf ? dbuf->size : 0, sg ? sg_dma_len(sg) : 0,
+		cb && cb->name ? cb->name : "unknown",
+		cb ? cb->addr_range.start : 0, cb ? cb->addr_range.size : 0,
+		!!(smem->flags & SMEM_SECURE));
+}
+
 static int msm_comm_qbuf_to_hfi(struct msm_vidc_inst *inst,
 		struct msm_vidc_buffer *mbuf)
 {
@@ -4367,10 +4445,18 @@ static int msm_comm_qbuf_to_hfi(struct msm_vidc_inst *inst,
 
 	if (mbuf->vvb.vb2_buf.type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
 		e = MSM_VIDC_DEBUGFS_EVENT_ETB;
+		if (msm_venc_uses_cepheus_nv12(inst) &&
+		    !test_and_set_bit(e, &inst->nv12_hfi_logged))
+			msm_comm_log_venc_hfi_buffer(inst, &mbuf->smem[0],
+				&frame_data, "ETB", mbuf->vvb.vb2_buf.index);
 		rc = call_hfi_op(hdev, session_etb, inst->session, &frame_data);
 	} else if (mbuf->vvb.vb2_buf.type ==
 			V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
 		e = MSM_VIDC_DEBUGFS_EVENT_FTB;
+		if (msm_venc_uses_cepheus_nv12(inst) &&
+		    !test_and_set_bit(e, &inst->nv12_hfi_logged))
+			msm_comm_log_venc_hfi_buffer(inst, &mbuf->smem[0],
+				&frame_data, "FTB", mbuf->vvb.vb2_buf.index);
 		rc = call_hfi_op(hdev, session_ftb, inst->session, &frame_data);
 	} else {
 		dprintk(VIDC_ERR, "%s: invalid qbuf type %d:\n", __func__,

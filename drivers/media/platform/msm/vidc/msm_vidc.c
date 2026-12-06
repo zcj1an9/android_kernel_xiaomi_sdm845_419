@@ -314,9 +314,15 @@ int msm_vidc_g_fmt(void *instance, struct v4l2_format *f)
 	f->fmt.pix_mp.plane_fmt[0].reserved[0] = VENUS_Y_SCANLINES(color_format,
 			inst->prop.height[port]);
 	if (is_decode_session(inst) && port == CAPTURE_PORT &&
-			color_format == COLOR_FMT_NV12_UBWC)
+			(color_format == COLOR_FMT_NV12_UBWC ||
+			 color_format == COLOR_FMT_NV12_BPP10_UBWC))
 		f->fmt.pix_mp.plane_fmt[0].sizeimage =
 			msm_vdec_capture_size(inst);
+	else if (is_encode_session(inst) && port == OUTPUT_PORT &&
+			(color_format == COLOR_FMT_NV12 ||
+			 color_format == COLOR_FMT_NV12_UBWC))
+		f->fmt.pix_mp.plane_fmt[0].sizeimage =
+			msm_venc_input_size(inst, "G_FMT");
 	else
 		f->fmt.pix_mp.plane_fmt[0].sizeimage = VENUS_BUFFER_SIZE(color_format,
 			inst->prop.width[port], inst->prop.height[port]);
@@ -528,6 +534,21 @@ static void msm_vidc_log_qbuf_error(struct msm_vidc_inst *inst,
 				sizeof(sizes) - written, " p%u=%u/%u", plane,
 				b->m.planes[plane].length,
 				vb->planes[plane].min_length);
+	}
+	if (vb && b->index == 0 && b->length == 1 &&
+	    b->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE &&
+	    rc == -EINVAL && b->m.planes[0].length < vb->planes[0].min_length &&
+	    msm_venc_uses_cepheus_nv12(inst)) {
+		const struct v4l2_plane *p = &b->m.planes[0];
+		struct dma_buf *dbuf = dma_buf_get(p->m.fd);
+		size_t capacity = IS_ERR(dbuf) ? 0 : dbuf->size;
+
+		dprintk_ratelimit(VIDC_ERR,
+			"venc nv12 %x QBUF len=%u min=%u dmabuf=%zu offset=%u bytesused=%u\n",
+			hash32_ptr(inst->session), p->length, vb->planes[0].min_length,
+			capacity, p->data_offset, p->bytesused);
+		if (!IS_ERR(dbuf))
+			dma_buf_put(dbuf);
 	}
 
 	dprintk_ratelimit(VIDC_ERR,
@@ -854,6 +875,13 @@ static int msm_vidc_queue_setup(struct vb2_queue *q,
 			*num_buffers > MAX_NUM_OUTPUT_BUFFERS)
 			bufreq->buffer_count_actual = *num_buffers =
 				MIN_NUM_OUTPUT_BUFFERS;
+		if (IS_ENABLED(CONFIG_MACH_XIAOMI_E1N) &&
+		    is_encode_session(inst) &&
+		    (inst->fmts[OUTPUT_PORT].fourcc == V4L2_PIX_FMT_NV12 ||
+		     inst->fmts[OUTPUT_PORT].fourcc == V4L2_PIX_FMT_NV12_UBWC))
+			inst->bufq[OUTPUT_PORT].plane_sizes[0] =
+				msm_venc_input_size(inst, "REQBUFS");
+
 		for (i = 0; i < *num_planes; i++)
 			sizes[i] = inst->bufq[OUTPUT_PORT].plane_sizes[i];
 
@@ -889,7 +917,9 @@ static int msm_vidc_queue_setup(struct vb2_queue *q,
 				MIN_NUM_CAPTURE_BUFFERS;
 
 		if (is_decode_session(inst) &&
-		    inst->fmts[CAPTURE_PORT].fourcc == V4L2_PIX_FMT_NV12_UBWC)
+		    (inst->fmts[CAPTURE_PORT].fourcc == V4L2_PIX_FMT_NV12_UBWC ||
+		     inst->fmts[CAPTURE_PORT].fourcc ==
+				V4L2_PIX_FMT_NV12_TP10_UBWC))
 			inst->bufq[CAPTURE_PORT].plane_sizes[0] =
 				msm_vdec_capture_size(inst);
 
@@ -963,6 +993,7 @@ int msm_vidc_set_internal_config(struct msm_vidc_inst *inst)
 {
 	int rc = 0;
 	u32 rc_mode;
+	bool mirror_vbr;
 	bool set_rc = false;
 	struct hal_vbv_hdr_buf_size hrd_buf_size;
 	struct hal_enable latency;
@@ -989,7 +1020,11 @@ int msm_vidc_set_internal_config(struct msm_vidc_inst *inst)
 	latency.enable =  msm_comm_g_ctrl_for_id(inst,
 			V4L2_CID_MPEG_VIDC_VIDEO_LOWLATENCY_MODE);
 
-	if (rc_mode == V4L2_MPEG_VIDEO_BITRATE_MODE_MBR_VFR) {
+	mirror_vbr = READ_ONCE(inst->mirror_qp_test);
+	if (mirror_vbr) {
+		rc_mode = V4L2_MPEG_VIDEO_BITRATE_MODE_VBR;
+		set_rc = true;
+	} else if (rc_mode == V4L2_MPEG_VIDEO_BITRATE_MODE_MBR_VFR) {
 		rc_mode = V4L2_MPEG_VIDEO_BITRATE_MODE_MBR;
 		set_rc = true;
 	} else if (rc_mode == V4L2_MPEG_VIDEO_BITRATE_MODE_VBR &&
@@ -1003,6 +1038,19 @@ int msm_vidc_set_internal_config(struct msm_vidc_inst *inst)
 		rc = call_hfi_op(hdev, session_set_property,
 			(void *)inst->session, HAL_PARAM_VENC_RATE_CONTROL,
 			(void *)&rc_mode);
+	}
+
+	if (mirror_vbr) {
+		if (rc)
+			return rc;
+
+		/* Test VBR with the hardware's low-latency work mode. */
+		latency.enable = V4L2_MPEG_MSM_VIDC_ENABLE;
+		rc = call_hfi_op(hdev, session_set_property,
+			inst->session, HAL_PARAM_VENC_LOW_LATENCY, &latency);
+		if (rc)
+			return rc;
+		inst->clk_data.low_latency_mode = true;
 	}
 
 	output_height = inst->prop.height[CAPTURE_PORT];
@@ -1137,6 +1185,34 @@ static int msm_vidc_set_rotation(struct msm_vidc_inst *inst)
 	return rc;
 }
 
+static bool msm_vidc_use_mirror_vbr(struct msm_vidc_inst *inst, u32 rc_mode)
+{
+	return IS_ENABLED(CONFIG_MACH_XIAOMI_E1N) &&
+		is_encode_session(inst) &&
+		inst->fmts[CAPTURE_PORT].fourcc == V4L2_PIX_FMT_HEVC &&
+		inst->prop.width[CAPTURE_PORT] == 1080 &&
+		inst->prop.height[CAPTURE_PORT] == 2248 &&
+		rc_mode == V4L2_MPEG_VIDEO_BITRATE_MODE_CBR &&
+		!(inst->flags & VIDC_SECURE) &&
+		!READ_ONCE(inst->venc_qp_range_set);
+}
+
+static void msm_vidc_set_mirror_qp_range(struct msm_vidc_inst *inst)
+{
+	struct hfi_device *hdev = inst->core->device;
+	struct hal_quantization_range qp_range = {
+		.qpi_min = 22, .qpp_min = 22, .qpb_min = 22,
+		.qpi_max = 38, .qpp_max = 40, .qpb_max = 42,
+	};
+	int rc;
+
+	rc = call_hfi_op(hdev, session_set_property, inst->session,
+			HAL_PARAM_VENC_SESSION_QP_RANGE, &qp_range);
+	dprintk(VIDC_ERR, "venc hevc mirror qp %x max=%u/%u/%u send_rc=%d\n",
+		hash32_ptr(inst->session), qp_range.qpi_max, qp_range.qpp_max,
+		qp_range.qpb_max, rc);
+}
+
 static inline int start_streaming(struct msm_vidc_inst *inst)
 {
 	int rc = 0;
@@ -1170,9 +1246,12 @@ static inline int start_streaming(struct msm_vidc_inst *inst)
 		}
 	}
 
+	WRITE_ONCE(inst->mirror_qp_test,
+		msm_vidc_use_mirror_vbr(inst, rc_mode));
 	value = msm_comm_g_ctrl_for_id(inst,
 		V4L2_CID_MPEG_VIDC_VENC_BITRATE_SAVINGS);
-	if (!value && rc_mode != V4L2_MPEG_VIDEO_BITRATE_MODE_VBR) {
+	if (!value && rc_mode != V4L2_MPEG_VIDEO_BITRATE_MODE_VBR &&
+	    !READ_ONCE(inst->mirror_qp_test)) {
 		struct hal_enable enable;
 
 		dprintk(VIDC_INFO,
@@ -1235,6 +1314,14 @@ static inline int start_streaming(struct msm_vidc_inst *inst)
 			"This session can't be submitted to HW %pK\n", inst);
 		goto fail_start;
 	}
+	if (READ_ONCE(inst->mirror_qp_test)) {
+		msm_vidc_set_mirror_qp_range(inst);
+		dprintk(VIDC_WARN,
+			"venc hevc mirror vbr %x work_mode=%u route=%u low_latency=%u target_bps=%u\n",
+			hash32_ptr(inst->session), inst->clk_data.work_mode,
+			inst->clk_data.work_route, inst->clk_data.low_latency_mode,
+			READ_ONCE(inst->clk_data.bitrate));
+	}
 
 	if (msm_comm_get_stream_output_mode(inst) ==
 			HAL_VIDEO_DECODER_SECONDARY) {
@@ -1244,6 +1331,8 @@ static inline int start_streaming(struct msm_vidc_inst *inst)
 	}
 
 	rc = msm_comm_try_get_bufreqs(inst);
+	if (!rc && msm_venc_uses_cepheus_nv12(inst))
+		msm_venc_input_size(inst, "STREAMON");
 
 	b.buffer_size = inst->bufq[CAPTURE_PORT].plane_sizes[0];
 	rc = call_hfi_op(hdev, session_set_property,

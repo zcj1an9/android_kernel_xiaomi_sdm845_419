@@ -22,6 +22,8 @@ int msm_venc_ctrl_init(struct msm_vidc_inst *inst,
 	const struct v4l2_ctrl_ops *ctrl_ops);
 int msm_venc_enum_fmt(void *instance, struct v4l2_fmtdesc *f);
 int msm_venc_s_fmt(void *instance, struct v4l2_format *f);
+bool msm_venc_uses_cepheus_nv12(const struct msm_vidc_inst *inst);
+u32 msm_venc_input_size(struct msm_vidc_inst *inst, const char *stage);
 int msm_venc_s_ctrl(void *instance, struct v4l2_ctrl *ctrl);
 int msm_venc_s_ext_ctrl(void *instance, struct v4l2_ext_controls *a);
 

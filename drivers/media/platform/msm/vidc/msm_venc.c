@@ -2571,6 +2571,8 @@ int msm_venc_s_ext_ctrl(struct msm_vidc_inst *inst,
 		dprintk(VIDC_DBG, "Control: HAL property=%x\n", property_id);
 		rc = call_hfi_op(hdev, session_set_property,
 				(void *)inst->session, property_id, pdata);
+		if (!rc && property_id == HAL_PARAM_VENC_SESSION_QP_RANGE)
+			WRITE_ONCE(inst->venc_qp_range_set, true);
 	}
 	return rc;
 }
@@ -2729,6 +2731,60 @@ static int msm_venc_set_csc(struct msm_vidc_inst *inst,
 	return rc;
 }
 
+bool msm_venc_uses_cepheus_nv12(const struct msm_vidc_inst *inst)
+{
+	return IS_ENABLED(CONFIG_MACH_XIAOMI_E1N) &&
+		inst->session_type == MSM_VIDC_ENCODER &&
+		inst->fmts[OUTPUT_PORT].fourcc == V4L2_PIX_FMT_NV12 &&
+		inst->bufq[OUTPUT_PORT].num_planes == 1 &&
+		!(inst->flags & VIDC_SECURE);
+}
+
+u32 msm_venc_input_size(struct msm_vidc_inst *inst, const char *stage)
+{
+	const struct msm_vidc_format *fmt = &inst->fmts[OUTPUT_PORT];
+	u32 width = inst->prop.width[OUTPUT_PORT];
+	u32 height = inst->prop.height[OUTPUT_PORT];
+	struct hal_buffer_requirements *bufreq;
+	u32 size;
+
+	if (!IS_ENABLED(CONFIG_MACH_XIAOMI_E1N) ||
+	    (fmt->fourcc != V4L2_PIX_FMT_NV12 &&
+	     fmt->fourcc != V4L2_PIX_FMT_NV12_UBWC) ||
+	    inst->bufq[OUTPUT_PORT].num_planes != 1 ||
+	    (inst->flags & VIDC_SECURE))
+		return fmt->get_frame_size(0, height, width);
+
+	if (!width || !height)
+		return 0;
+
+	if (fmt->fourcc == V4L2_PIX_FMT_NV12) {
+		const unsigned int color = COLOR_FMT_NV12;
+		u32 y_size = VENUS_Y_STRIDE(color, width) *
+				VENUS_Y_SCANLINES(color, height);
+		u32 uv_size = VENUS_UV_STRIDE(color, width) *
+				VENUS_UV_SCANLINES(color, height);
+
+		/* Match the cepheus linear NV12 layout and its 4K UV padding. */
+		size = ALIGN(y_size + uv_size + SZ_4K, SZ_4K);
+	} else {
+		/* Match the cepheus gralloc layout for both fields of NV12 UBWC. */
+		size = 2 * VENUS_BUFFER_SIZE_USED(COLOR_FMT_NV12_UBWC,
+						width, DIV_ROUND_UP(height, 2), 0);
+	}
+	bufreq = get_buff_req_buffer(inst, HAL_BUFFER_INPUT);
+	if (msm_venc_uses_cepheus_nv12(inst))
+		dprintk_ratelimit(VIDC_ERR,
+			"venc nv12 %x %s %ux%u layout=%u fw=%u region=%u align=%u queued_min=%u\n",
+			hash32_ptr(inst->session), stage, width, height, size,
+			bufreq ? bufreq->buffer_size : 0,
+			bufreq ? bufreq->buffer_region_size : 0,
+			bufreq ? bufreq->buffer_alignment : 0,
+			inst->bufq[OUTPUT_PORT].plane_sizes[0]);
+
+	return bufreq ? max(size, bufreq->buffer_size) : size;
+}
+
 int msm_venc_s_fmt(struct msm_vidc_inst *inst, struct v4l2_format *f)
 {
 	struct msm_vidc_format *fmt = NULL;
@@ -2849,6 +2905,7 @@ int msm_venc_s_fmt(struct msm_vidc_inst *inst, struct v4l2_format *f)
 		}
 	} else if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
 		struct hal_frame_size frame_sz;
+		bool cepheus_nv12;
 
 		inst->prop.width[OUTPUT_PORT] = f->fmt.pix_mp.width;
 		inst->prop.height[OUTPUT_PORT] = f->fmt.pix_mp.height;
@@ -2885,10 +2942,14 @@ int msm_venc_s_fmt(struct msm_vidc_inst *inst, struct v4l2_format *f)
 		inst->clk_data.opb_fourcc = f->fmt.pix_mp.pixelformat;
 		memcpy(&inst->fmts[fmt->type], fmt,
 				sizeof(struct msm_vidc_format));
-
-		f->fmt.pix_mp.plane_fmt[0].sizeimage =
-			inst->fmts[fmt->type].get_frame_size(0,
-			f->fmt.pix_mp.height, f->fmt.pix_mp.width);
+		cepheus_nv12 = msm_venc_uses_cepheus_nv12(inst);
+		if (cepheus_nv12) {
+			/* Query the requirements for NV12, not the previous input format. */
+			rc = msm_comm_set_color_format(inst, HAL_BUFFER_INPUT,
+					fmt->fourcc);
+			if (rc)
+				goto exit;
+		}
 
 		rc = msm_comm_try_get_bufreqs(inst);
 		if (rc) {
@@ -2896,6 +2957,9 @@ int msm_venc_s_fmt(struct msm_vidc_inst *inst, struct v4l2_format *f)
 				"Failed to get buffer requirements: %d\n", rc);
 			return rc;
 		}
+
+		f->fmt.pix_mp.plane_fmt[0].sizeimage =
+			msm_venc_input_size(inst, "S_FMT");
 
 		/*
 		 * Get OUTPUT plane Extradata size from HW. This may change
@@ -2919,7 +2983,8 @@ int msm_venc_s_fmt(struct msm_vidc_inst *inst, struct v4l2_format *f)
 				f->fmt.pix_mp.plane_fmt[i].sizeimage;
 		}
 
-		msm_comm_set_color_format(inst, HAL_BUFFER_INPUT, fmt->fourcc);
+		if (!cepheus_nv12)
+			msm_comm_set_color_format(inst, HAL_BUFFER_INPUT, fmt->fourcc);
 
 		fmt_constraint =
 		msm_comm_get_pixel_fmt_constraints(enc_pix_format_constraints,

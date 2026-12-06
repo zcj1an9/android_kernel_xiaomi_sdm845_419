@@ -2294,6 +2294,8 @@ static int venus_hfi_session_set_property(void *sess,
 		(struct hfi_cmd_session_set_property_packet *) &packet;
 	struct hal_session *session = sess;
 	struct venus_hfi_device *device;
+	const struct msm_vidc_inst *inst;
+	int pack_rc = 0;
 	int rc = 0;
 
 	if (!session || !session->device || !pdata) {
@@ -2312,23 +2314,37 @@ static int venus_hfi_session_set_property(void *sess,
 
 	rc = call_hfi_pkt_op(device, session_set_property,
 			pkt, session, ptype, pdata);
+	pack_rc = rc;
 
 	if (rc == -ENOTSUPP) {
 		dprintk(VIDC_DBG,
 			"set property: unsupported prop id: %#x\n", ptype);
 		rc = 0;
-		goto err_set_prop;
+		goto trace_bitrate;
 	} else if (rc) {
 		dprintk(VIDC_ERR, "set property: failed to create packet\n");
 		rc = -EINVAL;
-		goto err_set_prop;
+		goto trace_bitrate;
 	}
 
-	if (__iface_cmdq_write(session->device, pkt)) {
+	if (__iface_cmdq_write(session->device, pkt))
 		rc = -ENOTEMPTY;
-		goto err_set_prop;
-	}
 
+trace_bitrate:
+	inst = session->session_id;
+	if (IS_ENABLED(CONFIG_MACH_XIAOMI_E1N) && inst &&
+	    !session->is_decoder && session->codec == HAL_VIDEO_CODEC_HEVC &&
+	    !(inst->flags & VIDC_SECURE) &&
+	    (ptype == HAL_CONFIG_VENC_TARGET_BITRATE ||
+	     ptype == HAL_CONFIG_VENC_MAX_BITRATE)) {
+		const struct hal_bitrate *bitrate = pdata;
+
+		dprintk(VIDC_WARN,
+			"venc hevc bitrate %x %s bps=%u layer=%u pack_rc=%d send_rc=%d\n",
+			hash32_ptr(session),
+			ptype == HAL_CONFIG_VENC_TARGET_BITRATE ? "target" : "peak",
+			bitrate->bit_rate, bitrate->layer_id, pack_rc, rc);
+	}
 err_set_prop:
 	mutex_unlock(&device->lock);
 	return rc;

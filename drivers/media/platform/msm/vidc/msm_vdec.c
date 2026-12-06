@@ -482,6 +482,22 @@ static u32 get_frame_size(struct msm_vidc_inst *inst,
 	return frame_size;
 }
 
+static u32 msm_vdec_tp10_capture_size(u32 width, u32 height)
+{
+	const unsigned int fmt = COLOR_FMT_NV12_BPP10_UBWC;
+	u32 y_size = VENUS_Y_STRIDE(fmt, width) *
+			VENUS_Y_SCANLINES(fmt, height);
+	u32 uv_size = VENUS_UV_STRIDE(fmt, width) *
+			VENUS_UV_SCANLINES(fmt, height);
+	u32 y_meta_size = VENUS_Y_META_STRIDE(fmt, width) *
+			VENUS_Y_META_SCANLINES(fmt, height);
+	u32 uv_meta_size = VENUS_UV_META_STRIDE(fmt, width) *
+			VENUS_UV_META_SCANLINES(fmt, height);
+
+	return ALIGN(y_size, SZ_4K) + ALIGN(uv_size, SZ_4K) +
+		ALIGN(y_meta_size, SZ_4K) + ALIGN(uv_meta_size, SZ_4K);
+}
+
 u32 msm_vdec_capture_size(struct msm_vidc_inst *inst)
 {
 	const struct msm_vidc_format *fmt = &inst->fmts[CAPTURE_PORT];
@@ -489,9 +505,15 @@ u32 msm_vdec_capture_size(struct msm_vidc_inst *inst)
 	u32 height = inst->prop.height[CAPTURE_PORT];
 	u32 size;
 
-	if (fmt->fourcc != V4L2_PIX_FMT_NV12_UBWC ||
-	    inst->bufq[CAPTURE_PORT].num_planes != 2 ||
+	if (inst->bufq[CAPTURE_PORT].num_planes != 2 ||
 	    (inst->flags & VIDC_SECURE))
+		return fmt->get_frame_size(0, height, width);
+
+	if (fmt->fourcc == V4L2_PIX_FMT_NV12_TP10_UBWC &&
+	    inst->fmts[OUTPUT_PORT].fourcc == V4L2_PIX_FMT_HEVC)
+		return msm_vdec_tp10_capture_size(width, height);
+
+	if (fmt->fourcc != V4L2_PIX_FMT_NV12_UBWC)
 		return fmt->get_frame_size(0, height, width);
 
 	/* Keep both fields of UBWC, with extradata in the second plane. */
