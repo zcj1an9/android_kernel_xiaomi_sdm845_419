@@ -92,6 +92,18 @@ int32_t cam_sensor_get_sub_module_index(struct device_node *of_node,
 		of_node_put(src_node);
 	}
 
+	src_node = of_parse_phandle(of_node, "ir-led-src", 0);
+	if (src_node) {
+		rc = of_property_read_u32(src_node, "cell-index", &val);
+		of_node_put(src_node);
+		if (rc < 0) {
+			CAM_ERR(CAM_SENSOR, "Failed to read IR LED cell-index: %d",
+				rc);
+			return rc;
+		}
+		sensor_info->subdev_id[SUB_MODULE_IR_LED] = val;
+	}
+
 	rc = of_property_read_u32(of_node, "csiphy-sd-index", &val);
 	if (rc < 0)
 		CAM_ERR(CAM_SENSOR, "paring the dt node for csiphy rc %d", rc);
