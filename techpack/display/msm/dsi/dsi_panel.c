@@ -5862,6 +5862,11 @@ static int panel_disp_param_send_lock(struct dsi_panel *panel, int param)
 		drm_dev->hbm_status = 1;
 		break;
 	case 0x40000:
+		/* On dipper, keep low brightness updates on the normal path. */
+		if (IS_ENABLED(CONFIG_MACH_XIAOMI_E1N)) {
+			panel->dc_enable = false;
+			break;
+		}
 		pr_info("DC on\n");
 		panel->dc_enable = true;
 		break;
