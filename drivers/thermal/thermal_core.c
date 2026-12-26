@@ -1771,6 +1771,39 @@ thermal_temp_state_store(struct device *dev,
 static DEVICE_ATTR(temp_state, 0664,
 		   thermal_temp_state_show, thermal_temp_state_store);
 
+/* Xiaomi board temperature proxy. Keep the thermal zone's millidegrees C. */
+static ssize_t board_sensor_temp_show(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	struct thermal_zone_device *tz, *board = NULL;
+	int ret = -ENODEV;
+	int temp;
+
+	/* Do not cache a zone pointer across unregister or reprobe. */
+	mutex_lock(&thermal_list_lock);
+	list_for_each_entry(tz, &thermal_tz_list, node) {
+		if (strcmp(tz->type, "quiet_therm"))
+			continue;
+		if (board) {
+			ret = -EEXIST;
+			goto out;
+		}
+		board = tz;
+	}
+
+	if (board)
+		ret = thermal_zone_get_temp(board, &temp);
+out:
+	mutex_unlock(&thermal_list_lock);
+	if (ret)
+		return ret;
+	if (temp == THERMAL_TEMP_INVALID || temp == THERMAL_TEMP_INVALID_LOW)
+		return -ENODATA;
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", temp);
+}
+static DEVICE_ATTR_RO(board_sensor_temp);
+
 static int create_thermal_message_node(void) {
 	int ret = 0;
 
@@ -1795,6 +1828,10 @@ static int create_thermal_message_node(void) {
 		if (ret < 0)
 			pr_warn("Thermal: create boost node failed\n");
 
+		if (sysfs_create_file(&thermal_message_dev.kobj,
+				      &dev_attr_board_sensor_temp.attr))
+			pr_warn("Thermal: cannot create board_sensor_temp\n");
+
 		ret = sysfs_create_file(&thermal_message_dev.kobj, &dev_attr_temp_state.attr);
 		if (ret < 0)
 			pr_warn("Thermal: create temp state node failed\n");
@@ -1804,6 +1841,8 @@ static int create_thermal_message_node(void) {
 }
 
 static void destroy_thermal_message_node(void) {
+	sysfs_remove_file(&thermal_message_dev.kobj,
+			  &dev_attr_board_sensor_temp.attr);
 	sysfs_remove_file(&thermal_message_dev.kobj, &dev_attr_temp_state.attr);
 	sysfs_remove_file(&thermal_message_dev.kobj, &dev_attr_sconfig.attr);
 	sysfs_remove_file(&thermal_message_dev.kobj, &dev_attr_boost.attr);
