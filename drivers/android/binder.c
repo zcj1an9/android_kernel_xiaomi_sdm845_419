@@ -54,6 +54,9 @@
 #include <linux/fdtable.h>
 #include <linux/file.h>
 #include <linux/freezer.h>
+#ifdef CONFIG_MILLET
+#include <linux/millet.h>
+#endif
 #include <linux/fs.h>
 #include <linux/list.h>
 #include <linux/miscdevice.h>
@@ -2992,6 +2995,115 @@ static struct binder_node *binder_get_node_refs_for_txn(
 	return target_node;
 }
 
+#ifdef CONFIG_MILLET
+static void millet_binder_event(struct binder_proc *src, struct binder_proc *dst,
+				struct binder_transaction_data *tr, int reply)
+{
+	struct millet_data data;
+	unsigned int uid;
+	size_t space, size;
+
+	if (src == dst || !millet_frozen(dst->tsk))
+		return;
+
+	uid = task_uid(dst->tsk).val;
+	memset(&data, 0, sizeof(data));
+	data.owner = BINDER_TYPE;
+	data.uid = uid;
+	data.mod.k_priv.binder.trans.caller_uid = task_uid(src->tsk).val;
+	data.mod.k_priv.binder.trans.caller_pid = src->pid;
+	data.mod.k_priv.binder.trans.caller_tid = current->pid;
+	data.mod.k_priv.binder.trans.dst_pid = dst->pid;
+	data.mod.k_priv.binder.trans.tf_oneway = !!(tr->flags & TF_ONE_WAY);
+	data.mod.k_priv.binder.trans.code = tr->code;
+
+	if (!reply && (tr->flags & TF_ONE_WAY)) {
+		space = binder_alloc_get_free_async_space(&dst->alloc);
+		size = max_t(size_t, tr->data_size, tr->offsets_size);
+		if (space < READ_ONCE(binder_warn_ahead_space) || size > space / 3) {
+			data.pri[0] = BINDER_BUFF_WARN;
+			millet_sendmsg(&data);
+		}
+	}
+
+	/* The target is pinned here, unlike a remote thread's wait stack. */
+	if (reply) {
+		if (uid > READ_ONCE(frozen_uid_min))
+			return;
+		data.pri[0] = BINDER_REPLY;
+	} else if (uid >= READ_ONCE(frozen_uid_min)) {
+		data.pri[0] = BINDER_TRANS;
+	} else if (!(tr->flags & TF_ONE_WAY)) {
+		data.pri[0] = BINDER_THREAD_HAS_WORK;
+	} else {
+		return;
+	}
+	millet_sendmsg(&data);
+}
+
+static bool millet_binder_busy(struct binder_proc *proc, struct millet_data *data)
+{
+	struct rb_node *n;
+	struct binder_thread *thread;
+	struct binder_transaction *t;
+	bool incoming;
+
+	data->mod.k_priv.binder.stat.pid = proc->pid;
+	data->mod.k_priv.binder.stat.tid = 0;
+	binder_inner_proc_lock(proc);
+	if (!binder_worklist_empty_ilocked(&proc->todo)) {
+		data->mod.k_priv.binder.stat.reason = BINDER_PROC_IN_BUSY;
+		goto busy;
+	}
+	for (n = rb_first(&proc->threads); n; n = rb_next(n)) {
+		thread = rb_entry(n, struct binder_thread, rb_node);
+		data->mod.k_priv.binder.stat.tid = thread->pid;
+		if (!binder_worklist_empty_ilocked(&thread->todo)) {
+			data->mod.k_priv.binder.stat.reason = BINDER_THREAD_IN_BUSY;
+			goto busy;
+		}
+		t = thread->transaction_stack;
+		if (!t)
+			continue;
+		spin_lock(&t->lock);
+		incoming = t->to_thread == thread;
+		spin_unlock(&t->lock);
+		if (incoming) {
+			data->mod.k_priv.binder.stat.reason = BINDER_IN_TRANSACTION;
+			goto busy;
+		}
+	}
+	binder_inner_proc_unlock(proc);
+	return false;
+busy:
+	binder_inner_proc_unlock(proc);
+	return true;
+}
+
+void millet_query_binder(int uid)
+{
+	struct millet_data data;
+	struct binder_proc *proc;
+	bool busy = false;
+
+	memset(&data, 0, sizeof(data));
+	data.owner = BINDER_ST_TYPE;
+	data.uid = uid;
+	mutex_lock(&binder_procs_lock);
+	hlist_for_each_entry(proc, &binder_procs, proc_node) {
+		if (task_uid(proc->tsk).val == uid && millet_binder_busy(proc, &data)) {
+			busy = true;
+			millet_sendmsg(&data);
+		}
+	}
+	mutex_unlock(&binder_procs_lock);
+	data.mod.k_priv.binder.stat.pid = 0;
+	data.mod.k_priv.binder.stat.tid = 0;
+	data.mod.k_priv.binder.stat.reason = busy ? BINDER_IN_BUSY : BINDER_IN_IDLE;
+	millet_sendmsg(&data);
+}
+#endif
+
 static void binder_transaction(struct binder_proc *proc,
 			       struct binder_thread *thread,
 			       struct binder_transaction_data *tr, int reply,
@@ -3288,6 +3400,9 @@ static void binder_transaction(struct binder_proc *proc,
 		}
 	}
 
+#ifdef CONFIG_MILLET
+	millet_binder_event(proc, target_proc, tr, reply);
+#endif
 	trace_binder_transaction(reply, t, target_node);
 
 	t->buffer = binder_alloc_new_buf(&target_proc->alloc, tr->data_size,

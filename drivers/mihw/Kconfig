@@ -1,0 +1,7 @@
+config MILLET
+	bool "Xiaomi Millet app freezer notifications"
+	depends on ANDROID_BINDER_IPC && CGROUP_FREEZER && PROC_FS
+	depends on INET && IPV6=y && NETFILTER
+	help
+	  Report Binder, signal and incoming TCP events to the Xiaomi
+	  userspace freezer monitor over netlink protocol 29.

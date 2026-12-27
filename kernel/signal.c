@@ -46,6 +46,9 @@
 #include <linux/oom.h>
 #include <linux/capability.h>
 #include <linux/cgroup.h>
+#ifdef CONFIG_MILLET
+#include <linux/millet.h>
+#endif
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/signal.h>
@@ -1275,6 +1278,19 @@ int do_send_sig_info(int sig, struct siginfo *info, struct task_struct *p,
 		unlock_task_sighand(p, &flags);
 	}
 
+#ifdef CONFIG_MILLET
+	if (!ret && (sig == SIGKILL || sig == SIGTERM || sig == SIGABRT ||
+		     sig == SIGQUIT) && millet_frozen(p)) {
+		struct millet_data data;
+
+		memset(&data, 0, sizeof(data));
+		data.owner = SIG_TYPE;
+		data.uid = task_uid(p).val;
+		data.mod.k_priv.sig.killed_pid = task_tgid_nr(p);
+		data.mod.k_priv.sig.reason = KILLED_BY_PRO;
+		millet_sendmsg(&data);
+	}
+#endif
 	return ret;
 }
 
